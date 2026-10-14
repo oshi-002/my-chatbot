@@ -14,6 +14,7 @@ import json                          # NEW: safely puts text inside the copy but
 import time                          # NEW: tiny pauses for the typing effect
 import os                            # NEW: work with the chats folder
 import base64                        # NEW: lets us save files/images inside JSON
+import hmac                          # NEW: safe password comparison
 from datetime import date, datetime  # today's date, and timestamps for chats
 import streamlit as st               # builds the web page
 from google import genai             # talks to Gemini
@@ -247,6 +248,39 @@ def start_new_chat():
     st.session_state.chat_title = ""
     st.session_state.history = []
     st.session_state.reply_audio = None
+
+
+# ============================================================
+#  NEW: PASSWORD SCREEN
+#  If APP_PASSWORD is set (in Streamlit Secrets when deployed,
+#  or in your .env file), visitors must type it before chatting.
+#  If it isn't set (e.g. on your laptop), the app is open.
+# ============================================================
+def get_app_password():
+    try:
+        return st.secrets.get("APP_PASSWORD")       # Streamlit Cloud "Secrets" box
+    except Exception:
+        return os.environ.get("APP_PASSWORD")       # no secrets file -> check .env
+
+
+def require_password():
+    password = get_app_password()
+    if not password or st.session_state.get("logged_in"):
+        return                                      # no password set, or already logged in
+
+    st.title("🔒 My Chatbot")
+    entered = st.text_input("Enter the password to continue", type="password")
+    if entered:
+        # compare_digest compares safely (doesn't leak hints through timing)
+        if hmac.compare_digest(entered.encode(), str(password).encode()):
+            st.session_state.logged_in = True
+            st.rerun()
+        else:
+            st.error("Wrong password. Please try again.")
+    st.stop()                                       # don't show the chatbot yet
+
+
+require_password()
 
 
 # --- Page title ----------------------------------------------
