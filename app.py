@@ -65,13 +65,12 @@ def get_client():
 client = get_client()
 
 
-# --- NEW: open the knowledge base (only once) ----------------
+# --- NEW: open a user's knowledge base (once per user) -------
+# Each user has their OWN collection, so nobody can search
+# anyone else's documents. It's opened after login (see below).
 @st.cache_resource
-def get_knowledge_base():
-    return rag.get_collection()
-
-kb = get_knowledge_base()
-tools.KNOWLEDGE_BASE = kb   # NEW: let the document tools (agentic RAG) search it
+def get_knowledge_base(collection_name):
+    return rag.get_collection(collection_name)
 
 
 # --- Voice to text: send the recording to Gemini -------------
@@ -167,11 +166,10 @@ def text_pieces(stream, chunks):
 
 # ============================================================
 #  NEW: SAVING AND LOADING CHATS
-#  Every chat is saved as its own file in the "chats" folder,
-#  e.g. chats/20261012-183700.json
+#  Every chat is saved as its own file in the user's own folder,
+#  e.g. chats/oshi/20261012-183700.json
+#  (CHATS_DIR is set after login, further down.)
 # ============================================================
-CHATS_DIR = "chats"
-os.makedirs(CHATS_DIR, exist_ok=True)   # create the folder if it's missing
 
 
 def to_saveable(obj):
@@ -251,36 +249,86 @@ def start_new_chat():
 
 
 # ============================================================
-#  NEW: PASSWORD SCREEN
-#  If APP_PASSWORD is set (in Streamlit Secrets when deployed,
-#  or in your .env file), visitors must type it before chatting.
-#  If it isn't set (e.g. on your laptop), the app is open.
+#  NEW: LOGIN — every person gets their own private space
+#
+#  In Streamlit Secrets, list one line per person:
+#      [users]
+#      oshi = "oshi-password"
+#      rahul = "rahul-password"
+#
+#  - Each user only sees THEIR chats and THEIR documents.
+#  - Older setup: if only APP_PASSWORD is set, everyone shares one
+#    account called "me" (not private between people!).
+#  - Nothing set (e.g. on your laptop): no login, user "local".
 # ============================================================
-def get_app_password():
+def load_accounts():
+    """Return ({username: password}, shared_password) from Secrets/.env."""
+    accounts, shared_password = {}, None
     try:
-        return st.secrets.get("APP_PASSWORD")       # Streamlit Cloud "Secrets" box
+        if "users" in st.secrets:
+            accounts = {
+                str(name).strip().lower(): str(pw)
+                for name, pw in st.secrets["users"].items()
+            }
+        shared_password = st.secrets.get("APP_PASSWORD")
     except Exception:
-        return os.environ.get("APP_PASSWORD")       # no secrets file -> check .env
+        pass                                        # no secrets file (on your laptop)
+    shared_password = shared_password or os.environ.get("APP_PASSWORD")
+    return accounts, shared_password
 
 
-def require_password():
-    password = get_app_password()
-    if not password or st.session_state.get("logged_in"):
-        return                                      # no password set, or already logged in
+def require_login():
+    """Show the login screen until someone logs in. Returns the username."""
+    if st.session_state.get("user"):
+        return st.session_state.user                # already logged in
+
+    accounts, shared_password = load_accounts()
+    if not accounts and not shared_password:
+        st.session_state.user = "local"             # no login set up -> open app
+        return "local"
 
     st.title("🔒 My Chatbot")
-    entered = st.text_input("Enter the password to continue", type="password")
-    if entered:
-        # compare_digest compares safely (doesn't leak hints through timing)
-        if hmac.compare_digest(entered.encode(), str(password).encode()):
-            st.session_state.logged_in = True
+    with st.form("login"):
+        username = st.text_input("Username") if accounts else ""
+        password = st.text_input("Password", type="password")
+        submitted = st.form_submit_button("Log in")
+
+    if submitted:
+        if accounts:
+            name = username.strip().lower()
+            expected = accounts.get(name)
+            # compare_digest compares safely (doesn't leak hints through timing)
+            ok = expected is not None and hmac.compare_digest(
+                password.encode(), expected.encode()
+            )
+        else:
+            name = "me"
+            ok = hmac.compare_digest(password.encode(), str(shared_password).encode())
+
+        if ok:
+            st.session_state.user = name
             st.rerun()
         else:
-            st.error("Wrong password. Please try again.")
+            st.error("Wrong username or password.")
     st.stop()                                       # don't show the chatbot yet
 
 
-require_password()
+USER = require_login()
+
+# --- NEW: this user's private folders and knowledge base ------
+if USER == "local":
+    # On your laptop: keep using the original folders, so your
+    # existing chats and documents are still there
+    CHATS_DIR, KNOWLEDGE_DIR = "chats", rag.KNOWLEDGE_DIR
+    COLLECTION = rag.COLLECTION_NAME
+else:
+    safe_name = re.sub(r"[^a-z0-9_-]", "_", USER)   # safe to use as a folder name
+    CHATS_DIR = os.path.join("chats", safe_name)               # chats/oshi/
+    KNOWLEDGE_DIR = os.path.join(rag.KNOWLEDGE_DIR, safe_name)  # knowledge/oshi/
+    COLLECTION = f"user-{safe_name}-docs"                      # ChromaDB collection
+os.makedirs(CHATS_DIR, exist_ok=True)
+os.makedirs(KNOWLEDGE_DIR, exist_ok=True)
+kb = get_knowledge_base(COLLECTION)
 
 
 # --- Page title ----------------------------------------------
@@ -301,6 +349,14 @@ if "kb_uploader" not in st.session_state:
 
 # --- Sidebar: chat list + settings ---------------------------
 with st.sidebar:
+    # NEW: who is logged in, and a way to log out
+    if USER != "local":
+        who_col, out_col = st.columns([3, 2], vertical_alignment="center")
+        who_col.caption(f"👤 Logged in as **{USER}**")
+        if out_col.button("Log out", width="stretch"):
+            st.session_state.clear()     # forget everything about this session
+            st.rerun()
+
     # NEW: start a fresh conversation
     if st.button("➕ New chat", width="stretch"):
         start_new_chat()
@@ -367,7 +423,7 @@ with st.sidebar:
         for doc in new_docs:
             with st.spinner(f"Reading and indexing {doc.name}..."):
                 try:
-                    with open(os.path.join(rag.KNOWLEDGE_DIR, doc.name), "wb") as f:
+                    with open(os.path.join(KNOWLEDGE_DIR, doc.name), "wb") as f:
                         f.write(doc.getvalue())
                     count = rag.add_document(kb, doc.name, doc.getvalue())
                     st.toast(f"✅ {doc.name}: {count} chunks added")
@@ -380,7 +436,7 @@ with st.sidebar:
     if st.button("🔄 Index 'knowledge' folder", width="stretch"):
         with st.spinner("Indexing all files in the knowledge folder..."):
             try:
-                done = rag.index_folder(kb)
+                done = rag.index_folder(kb, KNOWLEDGE_DIR)
                 st.toast(f"✅ Indexed {len(done)} file(s)")
             except Exception as error:
                 st.error(f"Indexing failed: {error}")
@@ -395,7 +451,7 @@ with st.sidebar:
         left.caption(f"📄 {name} ({n_chunks} chunks)")
         if right.button("✖", key=f"rm_{name}", help=f"Remove {name}"):
             rag.remove_document(kb, name)
-            path = os.path.join(rag.KNOWLEDGE_DIR, name)
+            path = os.path.join(KNOWLEDGE_DIR, name)
             if os.path.exists(path):
                 os.remove(path)
             st.rerun()
@@ -516,14 +572,19 @@ if user_parts:
     # Python functions (from tools.py) are run automatically by the library:
     # Gemini asks for a tool -> the library runs your function -> sends the
     # result back -> Gemini continues writing the answer.
-    tool_list = []
-    if tools_on:
-        tool_list += tools.CALCULATOR_TOOLS
-    if agentic_on:
-        tool_list += tools.DOCUMENT_TOOLS        # NEW: agentic RAG
+    #
+    # NEW (multi-user): a FRESH set of tools for this request, connected to
+    # THIS user's knowledge base, with its own call log. Nothing is shared
+    # between people using the app at the same time.
+    call_log = []
+    tool_list = tools.build_tools(
+        call_log,
+        knowledge_base=kb,
+        calculator_on=tools_on,
+        documents_on=agentic_on,   # agentic RAG
+    )
     if search_on:
         tool_list.append(types.Tool(google_search=types.GoogleSearch()))
-    tools.CALL_LOG.clear()   # start a fresh record of tool calls for this answer
 
     # Gemini only needs "role" and "parts" from each message
     contents = [
@@ -572,7 +633,7 @@ if user_parts:
             st.stop()
 
         if not isinstance(reply_text, str) or not reply_text.strip():
-            if len(tools.CALL_LOG) >= 5:
+            if len(call_log) >= 5:
                 # NEW: the agent used all its tool steps without finishing
                 reply_text = (
                     "I used all my search steps without finding a clear answer. "
@@ -604,7 +665,7 @@ if user_parts:
 
         # NEW: show which of your tools were used, and with what
         tool_lines = []
-        for call in tools.CALL_LOG:
+        for call in call_log:
             if call["tool"] == "calculator":
                 tool_lines.append(f"🧮 **Calculator:** `{call['input']}` = {call['output']}")
             elif call["tool"] == "search_documents":

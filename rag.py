@@ -23,9 +23,9 @@ KNOWLEDGE_DIR = "knowledge"      # your documents live here
 DB_DIR = "knowledge_db"          # ChromaDB saves its data here
 COLLECTION_NAME = "my_documents" # the "bookshelf" inside ChromaDB
 
-CHUNK_SIZE = 3000               # max characters per chunk (~150-200 words)
+CHUNK_SIZE = 1000                # max characters per chunk (~150-200 words)
 CHUNK_OVERLAP = 200              # characters repeated between neighbouring chunks
-TOP_K = 8                   # how many chunks to fetch per question
+TOP_K = 4                        # how many chunks to fetch per question
 
 SUPPORTED = (".pdf", ".docx", ".txt", ".md")
 
@@ -35,8 +35,9 @@ os.makedirs(KNOWLEDGE_DIR, exist_ok=True)
 # ------------------------------------------------------------
 #  Connect to ChromaDB
 # ------------------------------------------------------------
-def get_collection():
-    """Open (or create) our collection.
+def get_collection(name=COLLECTION_NAME):
+    """Open (or create) a collection. Each user gets their own `name`,
+    so one person's documents are never searched for someone else.
 
     PersistentClient saves everything to the DB_DIR folder, so the
     knowledge base survives restarts. We don't pass an embedding model,
@@ -44,7 +45,7 @@ def get_collection():
     on your laptop. It downloads once (~80 MB) the first time it's used.
     """
     client = chromadb.PersistentClient(path=DB_DIR)
-    return client.get_or_create_collection(name=COLLECTION_NAME)
+    return client.get_or_create_collection(name=name)
 
 
 # ------------------------------------------------------------
@@ -150,12 +151,13 @@ def add_document(collection, filename, data):
     return len(documents)
 
 
-def index_folder(collection):
-    """Index every supported file inside the knowledge folder."""
+def index_folder(collection, folder=KNOWLEDGE_DIR):
+    """Index every supported file inside a knowledge folder."""
     results = {}
-    for filename in sorted(os.listdir(KNOWLEDGE_DIR)):
+    os.makedirs(folder, exist_ok=True)
+    for filename in sorted(os.listdir(folder)):
         if filename.lower().endswith(SUPPORTED):
-            with open(os.path.join(KNOWLEDGE_DIR, filename), "rb") as f:
+            with open(os.path.join(folder, filename), "rb") as f:
                 results[filename] = add_document(collection, filename, f.read())
     return results
 

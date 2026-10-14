@@ -6,8 +6,14 @@
 #  (like `expression: str`) to decide when to call it and what
 #  to pass in. So write the docstring as instructions for the AI.
 #
-#  To add a new tool: write a function below, then add it to
-#  the TOOLS list at the bottom.
+#  IMPORTANT (multi-user): the app is used by several people at
+#  the same time, on one server. So we never keep a user's data in
+#  shared global variables. Instead, build_tools() creates a FRESH
+#  set of tools for every request, connected to THAT user's
+#  knowledge base and THAT request's call log.
+#
+#  To add a new tool: write it inside build_tools() below and
+#  add it to the list it returns.
 # ============================================================
 
 import ast
@@ -15,17 +21,9 @@ import math
 import operator
 import rag      # our knowledge base code (rag.py), used by the document tools
 
-# The app sets this to the ChromaDB collection when it starts:
-#   tools.KNOWLEDGE_BASE = kb
-KNOWLEDGE_BASE = None
-
-# Every time a tool runs, we note it here so the app can show
-# "🧮 Used calculator: ..." under the answer.
-CALL_LOG = []
-
 
 # ------------------------------------------------------------
-#  Tool 1: Calculator
+#  The safe maths engine behind the calculator
 # ------------------------------------------------------------
 # Allowed operators: + - * / // % ** and negative numbers
 _OPERATORS = {
@@ -92,97 +90,123 @@ def _evaluate(node):
     raise ValueError("Unsupported expression. Use numbers, + - * / // % ** ( ) and math functions.")
 
 
-def calculator(expression: str) -> str:
-    """Calculate a math expression exactly. Always use this tool for arithmetic
-    instead of calculating in your head, including percentages, averages,
-    unit maths and money.
-
-    The expression uses Python math syntax, for example:
-      "1234 * 5678", "(450 + 320) / 7", "2 ** 10", "15 / 100 * 2400" (15% of 2400),
-      "sqrt(144) + 3", "sin(radians(30))", "log10(1000)", "factorial(10)".
-    Available functions: sqrt, cbrt, sin, cos, tan, asin, acos, atan, radians,
-    degrees, log, log10, log2, exp, abs, round, floor, ceil, factorial, min, max.
-    Constants: pi, e. Write powers as ** (not ^) and don't include commas in numbers.
-
-    Returns the result as text, or an error message starting with "Error".
-    """
+def calculate(expression):
+    """Compute an expression and return the result as text (or an error)."""
     expression = expression.replace("^", "**").replace(",", "")
     try:
-        tree = ast.parse(expression, mode="eval")
-        result = _evaluate(tree)
+        result = _evaluate(ast.parse(expression, mode="eval"))
         if isinstance(result, float):
             result = round(result, 10)              # hide float noise like 0.30000000000000004
             if result.is_integer():
                 result = int(result)
-        answer = str(result)
+        return expression, str(result)
     except ZeroDivisionError:
-        answer = "Error: division by zero."
+        return expression, "Error: division by zero."
     except Exception as error:
-        answer = f"Error: {error}"
-
-    CALL_LOG.append({"tool": "calculator", "input": expression, "output": answer})
-    return answer
+        return expression, f"Error: {error}"
 
 
 # ------------------------------------------------------------
-#  Tools 2 + 3: Agentic RAG — let Gemini search your documents itself
-#
-#  In classic RAG, the app ALWAYS searches before every question.
-#  In agentic RAG, searching is a tool: Gemini decides IF it needs
-#  to search, WHAT words to search for, and whether to search AGAIN.
+#  build_tools(): a fresh set of tools for ONE user's request
 # ------------------------------------------------------------
-def search_documents(query: str) -> str:
-    """Search the user's own documents (their knowledge base of PDFs, Word
-    and text files) and return the most relevant excerpts with their source.
+def build_tools(call_log, knowledge_base=None, calculator_on=True, documents_on=True):
+    """Return the list of tool functions for one request.
 
-    Use this whenever the question might be answered by the user's documents,
-    for example questions about their notes, policies, reports or files.
-    Write `query` as a short, complete search phrase about one topic, e.g.
-    "annual leave days per year" rather than "what about that?".
-    If the first search doesn't find the answer, search again with different
-    words or a narrower topic. For questions with several parts, search for
-    each part separately.
-
-    Returns excerpts labelled like "[Source 1: report.pdf, page 4]", or a
-    message saying nothing relevant was found.
+    call_log       -> a list; every tool run is noted here so the app can
+                      show "🧮 Calculator: ..." under the answer
+    knowledge_base -> THIS user's ChromaDB collection (for agentic RAG)
     """
-    if KNOWLEDGE_BASE is None or KNOWLEDGE_BASE.count() == 0:
-        answer = "The knowledge base is empty. The user hasn't added any documents yet."
-        CALL_LOG.append({"tool": "search_documents", "input": query, "output": answer, "hits": []})
+
+    # ---------------- Tool 1: Calculator ----------------
+    def calculator(expression: str) -> str:
+        """Calculate a math expression exactly. Always use this tool for arithmetic
+        instead of calculating in your head, including percentages, averages,
+        unit maths and money.
+
+        The expression uses Python math syntax, for example:
+          "1234 * 5678", "(450 + 320) / 7", "2 ** 10", "15 / 100 * 2400" (15% of 2400),
+          "sqrt(144) + 3", "sin(radians(30))", "log10(1000)", "factorial(10)".
+        Available functions: sqrt, cbrt, sin, cos, tan, asin, acos, atan, radians,
+        degrees, log, log10, log2, exp, abs, round, floor, ceil, factorial, min, max.
+        Constants: pi, e. Write powers as ** (not ^) and don't include commas in numbers.
+
+        Returns the result as text, or an error message starting with "Error".
+        """
+        cleaned, answer = calculate(expression)
+        call_log.append({"tool": "calculator", "input": cleaned, "output": answer})
         return answer
 
-    hits = rag.search(KNOWLEDGE_BASE, query)
-    if hits:
-        blocks = [f"[Source {i}: {rag.label(h)}]\n{h['text']}" for i, h in enumerate(hits, 1)]
-        answer = "\n\n".join(blocks)
-    else:
-        answer = "No relevant excerpts found."
+    # ---------------- Tool 2: Search my documents (agentic RAG) ----------------
+    def search_documents(query: str) -> str:
+        """Search the user's own documents (their knowledge base of PDFs, Word
+        and text files) and return the most relevant excerpts with their source.
 
-    CALL_LOG.append({"tool": "search_documents", "input": query, "output": answer, "hits": hits})
-    return answer
+        Use this whenever the question might be answered by the user's documents,
+        for example questions about their notes, policies, reports or files.
+        Write `query` as a short, complete search phrase about one topic, e.g.
+        "annual leave days per year" rather than "what about that?".
+        If the first search doesn't find the answer, search again with different
+        words or a narrower topic. For questions with several parts, search for
+        each part separately.
 
+        Returns excerpts labelled like "[Source 1: report.pdf, page 4]". If they
+        don't answer the question, answer from your own knowledge instead.
+        """
+        if knowledge_base is None or knowledge_base.count() == 0:
+            answer = (
+                "The knowledge base is empty. Answer the question from your own "
+                "general knowledge instead."
+            )
+            call_log.append({"tool": "search_documents", "input": query, "output": answer, "hits": []})
+            return answer
 
-def list_documents() -> str:
-    """List the names of all documents in the user's knowledge base.
+        hits = rag.search(knowledge_base, query)
+        if hits:
+            blocks = [f"[Source {i}: {rag.label(h)}]\n{h['text']}" for i, h in enumerate(hits, 1)]
+            answer = "\n\n".join(blocks)
+        else:
+            answer = "No excerpts found."
 
-    Use this when the user asks what documents or files you have access to,
-    or before searching if you need to know which documents exist.
-    """
-    if KNOWLEDGE_BASE is None:
-        names = {}
-    else:
-        names = rag.list_documents(KNOWLEDGE_BASE)
-    answer = (
-        "Documents: " + ", ".join(f"{n} ({c} chunks)" for n, c in names.items())
-        if names else "The knowledge base is empty."
-    )
-    CALL_LOG.append({"tool": "list_documents", "input": "", "output": answer})
-    return answer
+        # Put the "what to do next" reminder right inside the tool result.
+        # Smaller models follow instructions here much better than ones buried
+        # in a long system prompt, because it's the last thing they read.
+        answer += (
+            "\n\n---\nNOTE: These are simply the closest matches in the user's "
+            "documents and may be unrelated to the question. If they clearly answer "
+            "it, use them and name the document. If they don't, do NOT reply that "
+            "the information wasn't found. Instead, answer the question from your "
+            "own general knowledge (or with web search if it's available), and add "
+            "one short line saying the answer isn't from their documents."
+        )
+        call_log.append({"tool": "search_documents", "input": query, "output": answer, "hits": hits})
+        return answer
+
+    # ---------------- Tool 3: List my documents ----------------
+    def list_documents() -> str:
+        """List the names of all documents in the user's knowledge base.
+
+        Use this when the user asks what documents or files you have access to,
+        or before searching if you need to know which documents exist.
+        """
+        names = rag.list_documents(knowledge_base) if knowledge_base is not None else {}
+        answer = (
+            "Documents: " + ", ".join(f"{n} ({c} chunks)" for n, c in names.items())
+            if names else "The knowledge base is empty."
+        )
+        call_log.append({"tool": "list_documents", "input": "", "output": answer})
+        return answer
+
+    # ---------------- The tools for this request ----------------
+    tool_list = []
+    if calculator_on:
+        tool_list.append(calculator)
+    if documents_on:
+        tool_list += [search_documents, list_documents]
+    return tool_list
 
 
 # ------------------------------------------------------------
-#  The lists of tools the chatbot can use. Add new ones here!
+#  Kept for tool_test.py (single user, on your laptop only)
 # ------------------------------------------------------------
-CALCULATOR_TOOLS = [calculator]
-DOCUMENT_TOOLS = [search_documents, list_documents]   # used in "Agentic RAG" mode
-TOOLS = CALCULATOR_TOOLS                               # kept for tool_test.py
+CALL_LOG = []
+TOOLS = build_tools(CALL_LOG, calculator_on=True, documents_on=False)
