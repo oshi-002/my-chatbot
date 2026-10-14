@@ -1,0 +1,8 @@
+.env
+venv/
+__pycache__/
+chats/
+knowledge/
+knowledge_db/
+.streamlit/secrets.toml
+tool_test.py

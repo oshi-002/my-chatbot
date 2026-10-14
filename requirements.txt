@@ -1,0 +1,7 @@
+google-genai
+python-dotenv
+streamlit
+gTTS
+python-docx
+chromadb
+pypdf
